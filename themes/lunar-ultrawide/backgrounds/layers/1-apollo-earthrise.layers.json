@@ -1,0 +1,25 @@
+{
+  "layers": [
+    {
+      "file": "earth-stars.webp",
+      "geometry": "fill",
+      "factor": 0.15,
+      "naturalW": 4096,
+      "naturalH": 1152
+    },
+    {
+      "file": "earth-planet.webp",
+      "geometry": "fill",
+      "factor": 0.45,
+      "naturalW": 3834,
+      "naturalH": 1078
+    },
+    {
+      "file": "earth-surface.webp",
+      "geometry": "bottom",
+      "factor": 1.0,
+      "naturalW": 4600,
+      "naturalH": 624
+    }
+  ]
+}

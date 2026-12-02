@@ -1,0 +1,32 @@
+# Palette extracted via Aether from 1-apollo-earthrise.jpg and mapped to Omarchy v4 keys.
+mode = "dark"
+
+accent = "#8ecae6"
+selection = "#1d2633"
+muted = "#646d7a"
+
+background = "#05070a"
+dark_background = "#020305"
+darker_background = "#000000"
+lighter_background = "#141922"
+
+foreground = "#dce3ec"
+dark_foreground = "#7a8594"
+light_foreground = "#c5ccd3"
+bright_foreground = "#eef6ff"
+
+red = "#e07a84"
+yellow = "#e5c88a"
+green = "#8fd1b5"
+cyan = "#8ecae6"
+blue = "#6ea0d6"
+magenta = "#b39ddb"
+orange = "#d99b73"
+brown = "#9b8b7e"
+
+bright_red = "#f29ca4"
+bright_yellow = "#f5dfa8"
+bright_green = "#abe5cb"
+bright_cyan = "#b5e2f8"
+bright_blue = "#92bdf0"
+bright_magenta = "#ccb8ef"

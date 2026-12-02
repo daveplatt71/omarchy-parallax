@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "daveplatt71.parallax-background",
+  "name": "Parallax Background",
+  "version": "1.0.0",
+  "author": "daveplatt71",
+  "description": "Desktop background renderer with opt-in cursor parallax and multi-layer depth scenes",
+  "kinds": [
+    "service"
+  ],
+  "entryPoints": {
+    "service": "Background.qml"
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.background"
+  }
+}
