@@ -38,17 +38,21 @@ omarchy-parallax/
 │   └── lunar-ultrawide/                 # Apollo layered WebP theme + backgrounds/layers/
 ├── skills/
 │   └── omarchy-make-parallax-theme/     # Authoring & verification skill
+├── hooks/
+│   └── post-boot.d/
+│       └── 50-parallax-restore          # Post-boot hook to restore parallax after owed handoff
 └── scripts/
     ├── link.sh                          # Idempotent symlink installer (state backups on --force)
     ├── unlink.sh                        # Disables plugin (restoring stock background) and removes symlinks
-    └── check.sh                         # Manifest, sidecar, image, metadata, and theme validator
+    ├── check.sh                         # Manifest, sidecar, image, metadata, theme, and hook validator
+    └── test-post-boot.sh                # Mocked unit tests for hooks/post-boot.d/50-parallax-restore
 ```
 
 ## Installation
 
 > **Note:** Because this repository bundles a plugin, theme, and skill in separate subdirectories, `omarchy plugin add <url>` and `omarchy theme install <url>` do not work directly against the repository root. Clone the repository and use `./scripts/link.sh` instead.
 
-1. Clone the repository and link the plugin, theme, and skill into your Omarchy directories:
+1. Clone the repository and link the plugin, theme, skill, and `post-boot.d` hook into your Omarchy directories:
 
    ```bash
    git clone https://github.com/daveplatt71/omarchy-parallax.git ~/Work/omarchy-parallax
@@ -57,6 +61,8 @@ omarchy-parallax/
    ```
 
    *(Passing `--force` replaces conflicting paths after moving non-symlink targets into `${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-parallax/backups/<timestamp>/<kind>/<basename>` so backups never shadow active plugins or pollute theme/skill pickers.)*
+
+   Linking `hooks/post-boot.d/50-parallax-restore` to `~/.config/omarchy/hooks/post-boot.d/50-parallax-restore` keeps parallax active across reboots without any background daemon: on boot, `owed.service` hands off from the intro wallpaper to the shell background and can re-enable stock `omarchy.background`, clobbering `daveplatt71.parallax-background`. During `omarchy-hook post-boot`, `50-parallax-restore` waits for `omarchy-shell` and `owe status` to settle (up to `OMARCHY_PARALLAX_WAIT_TIMEOUT`, default `30s`), skips if a non-still `owe` wallpaper (video/GIF) is active or if `omarchy-shell background getParallax` already responds (`true` or manually paused `false`), and otherwise re-enables `daveplatt71.parallax-background` and verifies `getParallax` responds.
 
 2. Rescan plugins and enable `daveplatt71.parallax-background`:
 
@@ -94,7 +100,7 @@ Run the uninstaller from the repository before deleting the clone:
 ./scripts/unlink.sh
 ```
 
-`unlink.sh` verifies this repository owns the plugin symlink, disables `daveplatt71.parallax-background` via `omarchy plugin disable` (automatically restoring `omarchy.background`), removes only symlinks that resolve into this repository, triggers a plugin rescan, and reminds you to switch themes if `lunar-ultrawide` was active.
+`unlink.sh` verifies this repository owns the plugin symlink, disables `daveplatt71.parallax-background` via `omarchy plugin disable` (automatically restoring `omarchy.background`), removes only symlinks that resolve into this repository (plugin, theme, skill, and `~/.config/omarchy/hooks/post-boot.d/50-parallax-restore`), triggers a plugin rescan, and reminds you to switch themes if `lunar-ultrawide` was active.
 
 ## Sidecar Format (`backgrounds/layers/<stem>.layers.json`)
 
@@ -129,7 +135,14 @@ Run the full repository validation suite before committing:
 ./scripts/check.sh
 ```
 
-`check.sh` validates shell script syntax, `omarchy plugin validate`, image-only `backgrounds/` directories, sidecar bounds/stem matches/dimensions, unstripped EXIF/XMP/IPTC metadata, orphan layer assets, and `omarchy agent look theme` across every theme under `themes/`.
+`check.sh` validates shell script and `hooks/post-boot.d/*` syntax (plus the executable bit on `50-parallax-restore`), `omarchy plugin validate`, image-only `backgrounds/` directories, sidecar bounds/stem matches/dimensions, unstripped EXIF/XMP/IPTC metadata, orphan layer assets, `omarchy agent look theme` across every theme under `themes/`, and the mocked boot-hook suite in `./scripts/test-post-boot.sh`.
+
+To run the post-boot hook tests or check the live hook without waiting for a boot settle loop:
+
+```bash
+./scripts/test-post-boot.sh
+./hooks/post-boot.d/50-parallax-restore --once
+```
 
 When iterating on QML in a running shell, Qt's component cache can hold onto an unchanged `Background.qml` path; moving the entry point into a versioned subfolder (for example `v4/Background.qml`) and updating `entryPoints.service` in `manifest.json` forces a clean reload (flatten back before committing).
 

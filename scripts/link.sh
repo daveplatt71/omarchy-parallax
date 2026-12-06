@@ -66,3 +66,4 @@ link_one() {
 link_one "$REPO_DIR/plugins/daveplatt71.parallax-background" "$HOME/.config/omarchy/plugins/daveplatt71.parallax-background" "plugins"
 link_one "$REPO_DIR/themes/lunar-ultrawide" "$HOME/.config/omarchy/themes/lunar-ultrawide" "themes"
 link_one "$REPO_DIR/skills/omarchy-make-parallax-theme" "$HOME/.agents/skills/omarchy-make-parallax-theme" "skills"
+link_one "$REPO_DIR/hooks/post-boot.d/50-parallax-restore" "$HOME/.config/omarchy/hooks/post-boot.d/50-parallax-restore" "hooks"

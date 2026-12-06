@@ -14,6 +14,7 @@ fi
 plugin_dst="$HOME/.config/omarchy/plugins/$PLUGIN_ID"
 theme_dst="$HOME/.config/omarchy/themes/lunar-ultrawide"
 skill_dst="$HOME/.agents/skills/omarchy-make-parallax-theme"
+hook_dst="$HOME/.config/omarchy/hooks/post-boot.d/50-parallax-restore"
 
 resolve_symlink() {
   local dst="$1"
@@ -87,6 +88,7 @@ unlink_one() {
 unlink_one "$plugin_dst"
 unlink_one "$theme_dst"
 unlink_one "$skill_dst"
+unlink_one "$hook_dst"
 
 if [[ "$shell_reachable" -eq 1 ]] && command -v omarchy-shell >/dev/null 2>&1; then
   omarchy-shell -q shell rescanPlugins >/dev/null 2>&1 || true

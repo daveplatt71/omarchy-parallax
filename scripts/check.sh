@@ -23,17 +23,24 @@ check_no_metadata() {
   fi
 }
 
-# 1. Shell script syntax check
-for sh_file in "$REPO_DIR"/scripts/*.sh; do
+shopt -s nullglob
+
+# 1. Shell script and boot hook syntax & permission check
+for sh_file in "$REPO_DIR"/scripts/*.sh "$REPO_DIR"/hooks/post-boot.d/*; do
+  [[ -f "$sh_file" ]] || continue
   bash -n "$sh_file"
 done
-echo "ok: shell syntax"
+hook_file="$REPO_DIR/hooks/post-boot.d/50-parallax-restore"
+if [[ ! -x "$hook_file" ]]; then
+  echo "error: boot hook is missing or not executable: $hook_file" >&2
+  exit 1
+fi
+echo "ok: shell syntax and boot hook permissions"
 
 # 2. Plugin manifest & file validation
 omarchy plugin validate "$PLUGIN_DIR"
 echo "ok: plugin validate (daveplatt71.parallax-background)"
 
-shopt -s nullglob
 theme_count=0
 total_sidecar_count=0
 
@@ -183,4 +190,14 @@ if [[ "$total_sidecar_count" -eq 0 ]]; then
   echo "error: no .layers.json sidecars found under $REPO_DIR/themes/" >&2
   exit 1
 fi
+
+# 6. Post-boot hook tests
+test_post_boot="$REPO_DIR/scripts/test-post-boot.sh"
+if [[ ! -x "$test_post_boot" ]]; then
+  echo "error: test script is missing or not executable: $test_post_boot" >&2
+  exit 1
+fi
+"$test_post_boot"
+echo "ok: post-boot hook tests"
+
 echo "ok: all checks passed ($theme_count theme(s), $total_sidecar_count sidecar(s))"
