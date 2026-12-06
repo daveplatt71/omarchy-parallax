@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_NUMERIC=C
+
+PLUGIN_ID="${OMARCHY_PARALLAX_PLUGIN_ID:-daveplatt71.parallax-background}"
+PLUGINS_DIR="${OMARCHY_PARALLAX_PLUGINS_DIR:-$HOME/.config/omarchy/plugins}"
+WAIT_TIMEOUT="${OMARCHY_PARALLAX_WAIT_TIMEOUT:-30}"
+POLL_INTERVAL="${OMARCHY_PARALLAX_POLL_INTERVAL:-0.5}"
+VERIFY_TIMEOUT="${OMARCHY_PARALLAX_VERIFY_TIMEOUT:-5}"
+
+MODE="wait"
+if [[ $# -eq 1 ]]; then
+  case "$1" in
+    --once)
+      MODE="once"
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--once]"
+      exit 0
+      ;;
+    *)
+      echo "Usage: $0 [--once]" >&2
+      exit 2
+      ;;
+  esac
+elif [[ $# -gt 1 ]]; then
+  echo "Usage: $0 [--once]" >&2
+  exit 2
+fi
+
+log() {
+  printf '[parallax-restore] %s\n' "$*"
+}
+
+err() {
+  printf '[parallax-restore] error: %s\n' "$*" >&2
+}
+
+if ! command -v jq >/dev/null 2>&1; then
+  err "required command 'jq' not found on PATH"
+  exit 1
+fi
+
+now_sec() {
+  if [[ -n "${EPOCHREALTIME:-}" ]]; then
+    printf '%s' "$EPOCHREALTIME"
+  else
+    date +%s.%N
+  fi
+}
+
+float_add() {
+  LC_ALL=C awk -v a="$1" -v b="$2" 'BEGIN { printf "%.6f", a + b }'
+}
+
+float_lt() {
+  LC_ALL=C awk -v a="$1" -v b="$2" 'BEGIN { exit !(a < b) }'
+}
+
+get_parallax_state() {
+  local out
+  out="$(omarchy-shell background getParallax 2>&1 || true)"
+  out="${out//$'\r'/}"
+  out="${out#"${out%%[![:space:]]*}"}"
+  out="${out%"${out##*[![:space:]]}"}"
+  printf '%s' "$out"
+}
+
+query_owe_status() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 2 owe status 2>/dev/null
+  else
+    owe status 2>/dev/null
+  fi
+}
+
+# a. Require plugin manifest to exist.
+if [[ ! -f "$PLUGINS_DIR/$PLUGIN_ID/manifest.json" ]]; then
+  log "skip: plugin manifest not found at $PLUGINS_DIR/$PLUGIN_ID/manifest.json"
+  exit 0
+fi
+
+# b. Wait (unless --once) for omarchy-shell and owed to settle.
+owe_available=0
+if command -v owe >/dev/null 2>&1; then
+  owe_available=1
+fi
+
+deadline="$(float_add "$(now_sec)" "$WAIT_TIMEOUT")"
+owe_fail_count=0
+owe_fail_grace_polls=4
+settled=0
+skip_reason=""
+engine=""
+intro="false"
+source_kind=""
+
+while :; do
+  shell_ready=0
+  if omarchy plugin list --json >/dev/null 2>&1; then
+    shell_ready=1
+  fi
+
+  if [[ "$shell_ready" -eq 1 ]]; then
+    if [[ "$owe_available" -eq 0 ]]; then
+      settled=1
+      break
+    fi
+
+    if owe_json="$(query_owe_status)"; then
+      owe_fail_count=0
+      engine="$(jq -r '.engine // ""' <<<"$owe_json" 2>/dev/null || true)"
+      intro="$(jq -r 'if .intro == true then "true" else "false" end' <<<"$owe_json" 2>/dev/null || echo "false")"
+      source_kind="$(jq -r '.source_kind // ""' <<<"$owe_json" 2>/dev/null || true)"
+
+      if [[ "$intro" == "true" ]]; then
+        : # owed is still playing a boot intro
+      elif [[ -n "$source_kind" && "$source_kind" != "still" ]]; then
+        skip_reason="owe source_kind is '$source_kind' (engine='${engine:-unknown}')"
+        break
+      elif [[ -z "$engine" || "$engine" == "none" || "$engine" == "renderer" || "$engine" == "owe" ]]; then
+        : # owed is still waiting on shell or handing off still background
+      elif [[ "$engine" == "shell" ]]; then
+        settled=1
+        break
+      else
+        skip_reason="owe engine is '$engine'"
+        break
+      fi
+    else
+      owe_fail_count=$((owe_fail_count + 1))
+      if [[ "$MODE" == "once" || "$owe_fail_count" -ge "$owe_fail_grace_polls" ]]; then
+        # owed is not running; safe to proceed with shell check
+        settled=1
+        break
+      fi
+    fi
+  fi
+
+  if [[ "$MODE" == "once" ]]; then
+    if [[ "$shell_ready" -eq 0 ]]; then
+      skip_reason="omarchy-shell is not reachable"
+    else
+      skip_reason="owed is still settling (intro=${intro:-unknown}, engine=${engine:-unknown})"
+    fi
+    break
+  fi
+
+  if ! float_lt "$(now_sec)" "$deadline"; then
+    if [[ "$shell_ready" -eq 0 ]]; then
+      skip_reason="timed out waiting for omarchy-shell"
+    elif [[ "$owe_fail_count" -gt 0 ]]; then
+      # omarchy-shell is reachable and owe status never succeeded: treat owed as not running
+      settled=1
+    else
+      skip_reason="timed out waiting for owed to settle (intro=${intro:-unknown}, engine=${engine:-unknown})"
+    fi
+    break
+  fi
+
+  sleep "$POLL_INTERVAL"
+done
+
+if [[ -n "$skip_reason" ]]; then
+  log "skip: $skip_reason"
+  exit 0
+fi
+
+if [[ "$settled" -ne 1 ]]; then
+  log "skip: desktop environment did not settle"
+  exit 0
+fi
+
+# c. Verify whether parallax plugin is already active, then re-query plugin state and restore if needed.
+parallax_state="$(get_parallax_state)"
+if [[ "$parallax_state" == "true" || "$parallax_state" == "false" ]]; then
+  log "ok: $PLUGIN_ID already active (getParallax=$parallax_state)"
+  exit 0
+fi
+
+if ! plugin_json="$(omarchy plugin list --json 2>/dev/null)"; then
+  log "skip: omarchy-shell became unreachable before plugin state check"
+  exit 0
+fi
+
+plugin_enabled="$(
+  jq -r --arg id "$PLUGIN_ID" '
+    [.[] | select(.id == $id) | .enabled]
+    | if length == 0 then "missing" else (.[0] | tostring) end
+  ' <<<"$plugin_json" 2>/dev/null || echo "missing"
+)"
+
+if [[ "$plugin_enabled" == "missing" ]]; then
+  log "skip: $PLUGIN_ID is not registered in omarchy plugin list"
+  exit 0
+fi
+
+if [[ "$plugin_enabled" != "false" ]]; then
+  log "skip: $PLUGIN_ID is already enabled in plugin list (enabled=$plugin_enabled)"
+  exit 0
+fi
+
+log "restoring $PLUGIN_ID (getParallax returned: ${parallax_state:-<empty>})"
+if ! omarchy plugin enable "$PLUGIN_ID"; then
+  err "omarchy plugin enable $PLUGIN_ID failed"
+  exit 1
+fi
+
+verify_deadline="$(float_add "$(now_sec)" "$VERIFY_TIMEOUT")"
+while :; do
+  parallax_state="$(get_parallax_state)"
+  if [[ "$parallax_state" == "true" || "$parallax_state" == "false" ]]; then
+    log "restored $PLUGIN_ID (getParallax=$parallax_state)"
+    exit 0
+  fi
+
+  if ! float_lt "$(now_sec)" "$verify_deadline"; then
+    break
+  fi
+
+  sleep 0.25
+done
+
+err "self-test failed: $PLUGIN_ID did not respond to getParallax within ${VERIFY_TIMEOUT}s (last output: ${parallax_state:-<empty>})"
+exit 1
