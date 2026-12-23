@@ -384,6 +384,7 @@ Item {
 
     function refresh(): void {
       root.refreshBackground()
+      if (root.displayedBackground !== "") root.loadParallaxSidecar(root.displayedBackground)
     }
 
     function set(path: string): void {
@@ -476,10 +477,16 @@ Item {
   property real parallaxX: 0
   property real parallaxY: 0
   property var parallaxLayers: []
-  property string sidecarPath: ""
-  property string sidecarDir: ""
-  property string sidecarFallbackPath: ""
-  property string sidecarFallbackDir: ""
+  property string sidecarTargetBackground: ""
+  property string sidecarInFlightBackground: ""
+  property bool sidecarReloadQueued: false
+  readonly property int maxSidecarBytes: 65536
+  readonly property int maxLayerFileBytes: 52428800
+  readonly property int maxLayerCount: 8
+  readonly property int maxLayerDecodeDim: 8192
+  readonly property real maxTotalLayerPixels: 32000000
+  readonly property real minLayerAspectRatio: 0.125
+  readonly property real maxLayerAspectRatio: 8.0
 
   readonly property bool parallaxActive: parallax && !suspended && !Style.reduceMotion
     && !isVideo(displayedBackground) && (parallaxLayers.length > 0 || parallaxSingleImage)
@@ -670,85 +677,213 @@ Item {
   // sidecar renders each layer on its own depth. Schema:
   //   { "layers": [ { "file": "<relative-image>", "geometry": "fill"|"bottom",
   //                   "factor": 0.45, "naturalW": 3834, "naturalH": 1078 }, ... ] }
-  // Layers are placed in file order (back to front). A missing or malformed
-  // sidecar falls back to the single-image mode.
+  // Layers are placed in file order (back to front). Sidecars and layer paths
+  // are checked before reading with O_NOFOLLOW, fstat regular-file/size caps,
+  // and realpath containment strictly inside the scene directory. A missing or
+  // malformed sidecar falls back to the single-image mode.
+  readonly property string sidecarLoaderScript: [
+    "import json, math, os, re, stat, sys",
+    "MAX_SIDECAR = 65536",
+    "MAX_LAYER_BYTES = 52428800",
+    "MAX_LAYERS = 8",
+    "MAX_DIM = 16384",
+    "SAFE_REL = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]*\\.(png|jpe?g|webp)$', re.IGNORECASE)",
+    "O_NONBLOCK = getattr(os, 'O_NONBLOCK', 0)",
+    "O_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)",
+    "def has_symlink_component(root_dir, rel_path):",
+    "  cur = root_dir",
+    "  for part in rel_path.split('/'):",
+    "    if not part or part in ('.', '..'):",
+    "      return True",
+    "    cur = os.path.join(cur, part)",
+    "    if os.path.islink(cur):",
+    "      return True",
+    "  return False",
+    "def is_strictly_inside(root_dir, path):",
+    "  try:",
+    "    return os.path.commonpath([root_dir, path]) == root_dir and path != root_dir",
+    "  except ValueError:",
+    "    return False",
+    "def open_regular_inside(root_dir, rel_path, max_bytes):",
+    "  if has_symlink_component(root_dir, rel_path):",
+    "    return None, ''",
+    "  candidate = os.path.join(root_dir, rel_path)",
+    "  try:",
+    "    fd = os.open(candidate, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)",
+    "  except OSError:",
+    "    return None, ''",
+    "  try:",
+    "    st = os.fstat(fd)",
+    "    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:",
+    "      os.close(fd)",
+    "      return None, ''",
+    "    real = os.path.realpath(candidate)",
+    "    if not is_strictly_inside(root_dir, real):",
+    "      os.close(fd)",
+    "      return None, ''",
+    "    return fd, real",
+    "  except OSError:",
+    "    os.close(fd)",
+    "    return None, ''",
+    "def clamp_num(val, lo, hi, default):",
+    "  if isinstance(val, bool) or val is None:",
+    "    return default",
+    "  try:",
+    "    num = float(val)",
+    "  except (TypeError, ValueError):",
+    "    return default",
+    "  if not math.isfinite(num):",
+    "    return default",
+    "  return max(lo, min(hi, num))",
+    "def main():",
+    "  if len(sys.argv) < 2 or not sys.argv[1]:",
+    "    print('[]')",
+    "    return",
+    "  bg_path = sys.argv[1]",
+    "  bg_parent = os.path.dirname(bg_path)",
+    "  if not bg_parent:",
+    "    print('[]')",
+    "    return",
+    "  bg_dir = os.path.realpath(bg_parent)",
+    "  if not os.path.isdir(bg_dir):",
+    "    print('[]')",
+    "    return",
+    "  stem = os.path.splitext(os.path.basename(bg_path))[0]",
+    "  if not stem or stem in ('.', '..') or '/' in stem or '\\\\' in stem or '\\x00' in stem:",
+    "    print('[]')",
+    "    return",
+    "  sidecar_name = stem + '.layers.json'",
+    "  candidates = []",
+    "  layers_link = os.path.join(bg_dir, 'layers')",
+    "  if not os.path.islink(layers_link) and os.path.isdir(layers_link):",
+    "    layers_real = os.path.realpath(layers_link)",
+    "    if is_strictly_inside(bg_dir, layers_real):",
+    "      candidates.append((layers_real, sidecar_name))",
+    "  candidates.append((bg_dir, sidecar_name))",
+    "  scene_dir = ''",
+    "  raw = b''",
+    "  for cdir, cname in candidates:",
+    "    fd, _ = open_regular_inside(cdir, cname, MAX_SIDECAR)",
+    "    if fd is None:",
+    "      continue",
+    "    try:",
+    "      with os.fdopen(fd, 'rb') as fh:",
+    "        data = fh.read(MAX_SIDECAR + 1)",
+    "    except OSError:",
+    "      continue",
+    "    if not data or len(data) > MAX_SIDECAR:",
+    "      print('[]')",
+    "      return",
+    "    scene_dir = cdir",
+    "    raw = data",
+    "    break",
+    "  if not scene_dir or not raw:",
+    "    print('[]')",
+    "    return",
+    "  try:",
+    "    obj = json.loads(raw.decode('utf-8'))",
+    "  except Exception:",
+    "    print('[]')",
+    "    return",
+    "  if not isinstance(obj, dict) or not isinstance(obj.get('layers'), list):",
+    "    print('[]')",
+    "    return",
+    "  out = []",
+    "  for entry in obj['layers'][:MAX_LAYERS]:",
+    "    if not isinstance(entry, dict):",
+    "      continue",
+    "    f = entry.get('file')",
+    "    if not isinstance(f, str):",
+    "      continue",
+    "    f = f.strip()",
+    "    if (not f or len(f) > 256 or f[0] in ('/', '~') or '..' in f or '//' in f",
+    "        or '\\\\' in f or '://' in f or '?' in f or '#' in f or not SAFE_REL.match(f)):",
+    "      continue",
+    "    lfd, lreal = open_regular_inside(scene_dir, f, MAX_LAYER_BYTES)",
+    "    if lfd is None:",
+    "      continue",
+    "    os.close(lfd)",
+    "    geom = 'bottom' if entry.get('geometry') == 'bottom' else 'fill'",
+    "    factor = clamp_num(entry.get('factor', 1.0), -2.0, 2.0, 1.0)",
+    "    nat_w_f = clamp_num(entry.get('naturalW', 0), 0.0, float(MAX_DIM), 0.0)",
+    "    nat_h_f = clamp_num(entry.get('naturalH', 0), 0.0, float(MAX_DIM), 0.0)",
+    "    nat_w = int(math.floor(nat_w_f)) if nat_w_f > 0 else 0",
+    "    nat_h = int(math.floor(nat_h_f)) if nat_h_f > 0 else 0",
+    "    out.append({'path': lreal, 'geometry': geom, 'factor': factor, 'naturalW': nat_w, 'naturalH': nat_h})",
+    "  print(json.dumps(out, separators=(',', ':')))",
+    "main()"
+  ].join("\n")
+
+  function startSidecarLoader(backgroundPath) {
+    sidecarInFlightBackground = backgroundPath
+    sidecarLoader.command = ["python3", "-c", root.sidecarLoaderScript, backgroundPath]
+    sidecarLoader.running = true
+  }
+
   function loadParallaxSidecar(backgroundPath) {
-    sidecarDir = ""
-    sidecarFallbackPath = ""
-    sidecarFallbackDir = ""
     if (!backgroundPath || isVideo(backgroundPath)) {
+      sidecarTargetBackground = ""
+      sidecarReloadQueued = false
       parallaxLayers = []
-      sidecarPath = ""
       return
     }
-    var slash = backgroundPath.lastIndexOf("/")
-    if (slash < 0) {
+    if (backgroundPath.lastIndexOf("/") < 0) {
+      sidecarTargetBackground = ""
+      sidecarReloadQueued = false
       parallaxLayers = []
-      sidecarPath = ""
       return
     }
-    var dir = backgroundPath.substring(0, slash)
-    var base = backgroundPath.substring(slash + 1)
-    var dot = base.lastIndexOf(".")
-    var stem = dot >= 0 ? base.substring(0, dot) : base
-    // Prefer backgrounds/layers/<stem>.layers.json so backgrounds/ stays
-    // image-only for `omarchy agent look theme`; fall back to sibling sidecar.
-    sidecarDir = dir + "/layers"
-    sidecarFallbackDir = dir
-    sidecarFallbackPath = dir + "/" + stem + ".layers.json"
-    var nextPath = dir + "/layers/" + stem + ".layers.json"
-    if (sidecarPath === nextPath) {
-      sidecarFile.reload()
+    sidecarTargetBackground = backgroundPath
+    if (sidecarLoader.running) {
+      sidecarReloadQueued = true
     } else {
-      sidecarPath = nextPath
+      startSidecarLoader(backgroundPath)
     }
   }
 
   onDisplayedBackgroundChanged: loadParallaxSidecar(displayedBackground)
 
-  FileView {
-    id: sidecarFile
-    path: root.sidecarPath
-    watchChanges: true
-    printErrors: false
-    onLoaded: root.handleSidecarJson(text())
-    onFileChanged: reload()
-    onLoadFailed: {
-      if (root.sidecarFallbackPath && root.sidecarPath !== root.sidecarFallbackPath) {
-        root.sidecarDir = root.sidecarFallbackDir
-        root.sidecarPath = root.sidecarFallbackPath
-      } else {
-        root.parallaxLayers = []
+  Process {
+    id: sidecarLoader
+    stdout: StdioCollector { id: sidecarLoaderOut }
+    onExited: function(exitCode) {
+      if (root.destroying) return
+      if (root.sidecarReloadQueued) {
+        root.sidecarReloadQueued = false
+        if (root.sidecarTargetBackground && !root.isVideo(root.sidecarTargetBackground)) {
+          root.startSidecarLoader(root.sidecarTargetBackground)
+        } else {
+          root.parallaxLayers = []
+        }
+        return
       }
+      if (root.sidecarInFlightBackground !== root.displayedBackground) return
+      if (exitCode !== 0) {
+        root.parallaxLayers = []
+        return
+      }
+      root.handleSidecarJson(sidecarLoaderOut.text)
     }
   }
 
   function handleSidecarJson(raw) {
-    if (!raw || String(raw).length > 65536) {
+    if (!raw || String(raw).length > root.maxSidecarBytes * 4) {
       root.parallaxLayers = []
       return
     }
-    var obj
-    try { obj = JSON.parse(raw) } catch (e) { root.parallaxLayers = []; return }
-    if (!obj || !Array.isArray(obj.layers)) {
+    var arr
+    try { arr = JSON.parse(raw) } catch (e) { root.parallaxLayers = []; return }
+    if (!Array.isArray(arr)) {
       root.parallaxLayers = []
       return
     }
-    var dir = root.sidecarDir
     var layers = []
-    var count = Math.min(obj.layers.length, 8)
-    var safeRelRe = /^[A-Za-z0-9][A-Za-z0-9._\/-]*\.(png|jpe?g|webp)$/i
+    var count = Math.min(arr.length, root.maxLayerCount)
     for (var i = 0; i < count; i++) {
-      var l = obj.layers[i]
-      if (!l || typeof l.file !== "string") continue
-      var f = String(l.file).trim()
-      if (!f || f.length > 256 || f.charAt(0) === "/" || f.charAt(0) === "~"
-          || f.indexOf("..") !== -1 || f.indexOf("//") !== -1
-          || f.indexOf("\\") !== -1 || f.indexOf("://") !== -1
-          || f.indexOf("?") !== -1 || f.indexOf("#") !== -1) {
-        continue
-      }
-      if (!safeRelRe.test(f)) continue
+      var l = arr[i]
+      if (!l || typeof l.path !== "string") continue
+      var p = String(l.path)
+      if (!p || p.charAt(0) !== "/" || p.indexOf("..") !== -1 || /[\x00-\x1f]/.test(p)) continue
       var geom = l.geometry === "bottom" ? "bottom" : "fill"
       var rawFactor = (l.factor === undefined || l.factor === null) ? 1.0 : Number(l.factor)
       var factor = isFinite(rawFactor) ? Math.max(-2.0, Math.min(2.0, rawFactor)) : 1.0
@@ -757,7 +892,7 @@ Item {
       var natW = isFinite(rawW) && rawW > 0 ? Math.min(16384, Math.floor(rawW)) : 0
       var natH = isFinite(rawH) && rawH > 0 ? Math.min(16384, Math.floor(rawH)) : 0
       layers.push({
-        path: dir + "/" + f,
+        path: p,
         geometry: geom,
         factor: factor,
         naturalW: natW,
@@ -767,11 +902,58 @@ Item {
     root.parallaxLayers = layers
   }
 
+  function clampedLayerAspect(layer, panelW, panelH) {
+    var fallback = panelH > 0 ? (panelW / panelH) : (16 / 9)
+    var aspect = (layer && layer.naturalW > 0 && layer.naturalH > 0)
+      ? (layer.naturalW / layer.naturalH) : fallback
+    if (!isFinite(aspect) || aspect <= 0) aspect = 16 / 9
+    return Math.max(root.minLayerAspectRatio, Math.min(root.maxLayerAspectRatio, aspect))
+  }
+
+  function layerRawDecodeSize(layer, panelW, panelH, dpr) {
+    if (!layer || panelW <= 0 || panelH <= 0) return { width: 0, height: 0 }
+    var scale = (dpr && dpr > 0) ? dpr : 1
+    var overscan = 1.10
+    var aspect = clampedLayerAspect(layer, panelW, panelH)
+    var minCoverW = panelW * overscan
+    var minCoverH = panelH * overscan
+    var coverW = Math.max(minCoverW, minCoverH * aspect)
+    var itemW = layer.geometry === "bottom" ? minCoverW : coverW
+    var itemH = aspect > 0 ? (itemW / aspect) : minCoverH
+    var capW = layer.naturalW > 0 ? Math.min(root.maxLayerDecodeDim, layer.naturalW) : root.maxLayerDecodeDim
+    var capH = layer.naturalH > 0 ? Math.min(root.maxLayerDecodeDim, layer.naturalH) : root.maxLayerDecodeDim
+    return {
+      width: Math.min(capW, Math.max(1, Math.ceil(itemW * scale))),
+      height: Math.min(capH, Math.max(1, Math.ceil(itemH * scale)))
+    }
+  }
+
+  // Keep combined decoded RGBA pixels across all layers and all screens within
+  // maxTotalLayerPixels so multi-layer scenes cannot exhaust shell memory.
+  readonly property real layerDecodeBudgetScale: {
+    var layers = root.parallaxLayers
+    var screens = Quickshell.screens
+    if (!layers || layers.length === 0 || !screens || screens.length === 0) return 1.0
+    var totalPixels = 0
+    for (var s = 0; s < screens.length; s++) {
+      var scr = screens[s]
+      if (!scr || !(scr.width > 0) || !(scr.height > 0)) continue
+      var dpr = (scr.devicePixelRatio && scr.devicePixelRatio > 0) ? scr.devicePixelRatio : 1
+      for (var i = 0; i < layers.length; i++) {
+        var sz = layerRawDecodeSize(layers[i], scr.width, scr.height, dpr)
+        totalPixels += sz.width * sz.height
+      }
+    }
+    if (totalPixels <= root.maxTotalLayerPixels) return 1.0
+    return Math.sqrt(root.maxTotalLayerPixels / totalPixels)
+  }
+
   Component.onCompleted: refreshBackground()
   Component.onDestruction: {
     root.destroying = true
     cursorPollerRestart.stop()
     cursorPoller.running = false
+    sidecarLoader.running = false
   }
 
   Variants {
@@ -943,9 +1125,7 @@ Item {
             required property var modelData
             readonly property bool layerReady: layerImage.status === Image.Ready
             readonly property real overscan: 1.10
-            readonly property real aspect: modelData.naturalW > 0 && modelData.naturalH > 0
-              ? (modelData.naturalW / modelData.naturalH)
-              : (panel.height > 0 ? panel.width / panel.height : 16 / 9)
+            readonly property real aspect: root.clampedLayerAspect(modelData, panel.width, panel.height)
             readonly property real minCoverW: panel.width * overscan
             readonly property real minCoverH: panel.height * overscan
             readonly property real coverW: Math.max(minCoverW, minCoverH * aspect)
@@ -961,10 +1141,9 @@ Item {
               id: layerImage
               anchors.fill: parent
               readonly property real dpr: (panel.screen && panel.screen.devicePixelRatio > 0) ? panel.screen.devicePixelRatio : 1
-              readonly property int capW: modelData.naturalW > 0 ? modelData.naturalW : 16384
-              readonly property int capH: modelData.naturalH > 0 ? modelData.naturalH : 16384
-              readonly property int decodeW: panel.sized ? Math.min(capW, Math.max(1, Math.ceil(layerItem.width * dpr))) : 0
-              readonly property int decodeH: panel.sized ? Math.min(capH, Math.max(1, Math.ceil(layerItem.height * dpr))) : 0
+              readonly property var rawDecode: panel.sized ? root.layerRawDecodeSize(modelData, panel.width, panel.height, dpr) : ({ width: 0, height: 0 })
+              readonly property int decodeW: rawDecode.width > 0 ? Math.max(1, Math.floor(rawDecode.width * root.layerDecodeBudgetScale)) : 0
+              readonly property int decodeH: rawDecode.height > 0 ? Math.max(1, Math.floor(rawDecode.height * root.layerDecodeBudgetScale)) : 0
               source: decodeW > 0 ? root.imageUrl(modelData.path) : ""
               sourceSize.width: decodeW
               sourceSize.height: decodeH
