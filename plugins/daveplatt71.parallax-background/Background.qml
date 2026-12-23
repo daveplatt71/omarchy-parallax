@@ -489,17 +489,41 @@ Item {
   readonly property string stageRootDir: stageBaseDir + "/" + stageRootName
   property string activeStageGenDir: ""
   readonly property int maxSidecarBytes: 65536
-  readonly property int maxLayerFileBytes: 52428800
-  readonly property int maxSceneFileBytes: 67108864
+  readonly property int maxLayerFileBytes: 20971520
+  readonly property int maxSceneFileBytes: 33554432
   readonly property int maxLayerCount: 8
   readonly property int maxLayerDecodeDim: 8192
+  readonly property int maxLayerNativeDim: 8192
+  readonly property real maxLayerNativePixels: 16000000
+  readonly property real maxTotalNativePixels: 32000000
   readonly property real maxTotalLayerPixels: 32000000
   readonly property real minLayerAspectRatio: 0.1
   readonly property real maxLayerAspectRatio: 10.0
 
+  // Reactive multi-screen native pixel guard so hot-plugged monitors cannot
+  // push combined worst-case Qt decoder working memory past maxTotalNativePixels.
+  readonly property var budgetedParallaxLayers: {
+    var layers = root.parallaxLayers
+    if (!layers || layers.length === 0) return []
+    var screenCount = Math.max(1, Quickshell.screens ? Quickshell.screens.length : 1)
+    var perScreenBudget = Math.floor(root.maxTotalNativePixels / screenCount)
+    var kept = []
+    var used = 0
+    for (var i = 0; i < layers.length; i++) {
+      var l = layers[i]
+      if (!l || !(l.naturalW > 0) || !(l.naturalH > 0)) continue
+      var px = l.naturalW * l.naturalH
+      if (l.naturalW > root.maxLayerNativeDim || l.naturalH > root.maxLayerNativeDim) continue
+      if (px > root.maxLayerNativePixels || used + px > perScreenBudget) continue
+      used += px
+      kept.push(l)
+    }
+    return kept
+  }
+
   readonly property bool parallaxActive: parallax && !suspended && !Style.reduceMotion
-    && !isVideo(displayedBackground) && (parallaxLayers.length > 0 || parallaxSingleImage)
-  readonly property bool layeredModeActive: parallaxActive && parallaxLayers.length > 0
+    && !isVideo(displayedBackground) && (budgetedParallaxLayers.length > 0 || parallaxSingleImage)
+  readonly property bool layeredModeActive: parallaxActive && budgetedParallaxLayers.length > 0
 
   onParallaxActiveChanged: {
     if (!parallaxActive) {
@@ -711,10 +735,12 @@ Item {
   readonly property string sidecarLoaderScript: [
     "import json, math, os, re, shutil, stat, struct, sys, tempfile",
     "MAX_SIDECAR = 65536",
-    "MAX_LAYER_BYTES = 52428800",
-    "MAX_SCENE_BYTES = 67108864",
+    "MAX_LAYER_BYTES = 20971520",
+    "MAX_SCENE_BYTES = 33554432",
     "MAX_LAYERS = 8",
-    "MAX_DIM = 16384",
+    "MAX_DIM = 8192",
+    "MAX_LAYER_NATIVE_PIXELS = 16000000",
+    "MAX_TOTAL_NATIVE_PIXELS = 32000000",
     "MIN_ASPECT = 0.1",
     "MAX_ASPECT = 10.0",
     "SAFE_REL = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]*\\.(png|jpe?g|webp)$', re.IGNORECASE)",
@@ -764,7 +790,10 @@ Item {
     "    return 0, 0",
     "  pos = 12",
     "  n = len(data)",
-    "  while pos + 8 <= n:",
+    "  max_w, max_h = 0, 0",
+    "  chunks = 0",
+    "  while pos + 8 <= n and chunks < 64:",
+    "    chunks += 1",
     "    ctype = data[pos:pos+4]",
     "    clen = struct.unpack('<I', data[pos+4:pos+8])[0]",
     "    pstart = pos + 8",
@@ -772,24 +801,30 @@ Item {
     "    if pend > n:",
     "      break",
     "    if ctype == b'VP8X' and clen >= 10:",
+    "      if data[pstart] & 0x02:",
+    "        return 0, 0",
     "      w = 1 + int.from_bytes(data[pstart+4:pstart+7], 'little')",
     "      h = 1 + int.from_bytes(data[pstart+7:pstart+10], 'little')",
-    "      return w, h",
-    "    if ctype == b'VP8L' and clen >= 5 and data[pstart] == 0x2F:",
+    "      max_w = max(max_w, w)",
+    "      max_h = max(max_h, h)",
+    "    elif ctype == b'VP8L' and clen >= 5 and data[pstart] == 0x2F:",
     "      b = struct.unpack('<I', data[pstart+1:pstart+5])[0]",
-    "      return (b & 0x3FFF) + 1, ((b >> 14) & 0x3FFF) + 1",
-    "    if ctype == b'VP8 ' and clen >= 10 and data[pstart+3:pstart+6] == b'\\x9d\\x01\\x2a':",
+    "      max_w = max(max_w, (b & 0x3FFF) + 1)",
+    "      max_h = max(max_h, ((b >> 14) & 0x3FFF) + 1)",
+    "    elif ctype == b'VP8 ' and clen >= 10 and data[pstart+3:pstart+6] == b'\\x9d\\x01\\x2a':",
     "      w = struct.unpack('<H', data[pstart+6:pstart+8])[0] & 0x3FFF",
     "      h = struct.unpack('<H', data[pstart+8:pstart+10])[0] & 0x3FFF",
-    "      return w, h",
+    "      max_w = max(max_w, w)",
+    "      max_h = max(max_h, h)",
     "    pos = pend + (clen & 1)",
-    "  return 0, 0",
+    "  return max_w, max_h",
     "def parse_jpeg_dims(data):",
     "  if len(data) < 4 or data[:2] != b'\\xff\\xd8':",
     "    return 0, 0",
     "  pos = 2",
     "  n = len(data)",
-    "  sof = {0xC0,0xC1,0xC2,0xC3,0xC5,0xC6,0xC7,0xC9,0xCA,0xCB,0xCD,0xCE,0xCF}",
+    "  max_w, max_h = 0, 0",
+    "  sof = {0xC0,0xC1,0xC2,0xC3,0xC5,0xC6,0xC7,0xC9,0xCA,0xCB,0xCD,0xCE,0xCF,0xDE}",
     "  while pos < n:",
     "    while pos < n and data[pos] != 0xFF:",
     "      pos += 1",
@@ -799,6 +834,8 @@ Item {
     "      break",
     "    marker = data[pos]",
     "    pos += 1",
+    "    if marker == 0xDA:",
+    "      break",
     "    if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7) or marker in (0x00, 0x01):",
     "      continue",
     "    if pos + 2 > n:",
@@ -808,9 +845,10 @@ Item {
     "      break",
     "    if marker in sof and seg_len >= 7:",
     "      h, w = struct.unpack('>HH', data[pos+3:pos+7])",
-    "      return w, h",
+    "      max_w = max(max_w, w)",
+    "      max_h = max(max_h, h)",
     "    pos += seg_len",
-    "  return 0, 0",
+    "  return max_w, max_h",
     "def parse_image_info(data):",
     "  if data[:8] == b'\\x89PNG\\r\\n\\x1a\\n':",
     "    w, h = parse_png_dims(data); ext = 'png'",
@@ -820,7 +858,7 @@ Item {
     "    w, h = parse_jpeg_dims(data); ext = 'jpg'",
     "  else:",
     "    return 0, 0, ''",
-    "  if w <= 0 or h <= 0 or w > MAX_DIM or h > MAX_DIM:",
+    "  if w <= 0 or h <= 0 or w > MAX_DIM or h > MAX_DIM or (w * h) > MAX_LAYER_NATIVE_PIXELS:",
     "    return 0, 0, ''",
     "  aspect = w / float(h)",
     "  if aspect < MIN_ASPECT or aspect > MAX_ASPECT:",
@@ -891,6 +929,11 @@ Item {
     "    return",
     "  bg_path, stage_base, stage_name = sys.argv[1], sys.argv[2], sys.argv[3]",
     "  prev_gen = sys.argv[4] if len(sys.argv) >= 5 else ''",
+    "  try:",
+    "    screen_count = max(1, int(sys.argv[5])) if len(sys.argv) >= 6 else 1",
+    "  except ValueError:",
+    "    screen_count = 1",
+    "  scene_native_budget = max(1, MAX_TOTAL_NATIVE_PIXELS // screen_count)",
     "  bg_parent = os.path.dirname(bg_path)",
     "  if not bg_parent:",
     "    print('[]')",
@@ -941,6 +984,7 @@ Item {
     "      return",
     "    staged = []",
     "    total_bytes = 0",
+    "    total_native_pixels = 0",
     "    for idx, entry in enumerate(obj['layers'][:MAX_LAYERS]):",
     "      if not isinstance(entry, dict):",
     "        continue",
@@ -960,7 +1004,11 @@ Item {
     "      actual_w, actual_h, ext = parse_image_info(ldata)",
     "      if not ext:",
     "        continue",
+    "      layer_native_pixels = actual_w * actual_h",
+    "      if total_native_pixels + layer_native_pixels > scene_native_budget:",
+    "        continue",
     "      total_bytes += len(ldata)",
+    "      total_native_pixels += layer_native_pixels",
     "      geom = 'bottom' if entry.get('geometry') == 'bottom' else 'fill'",
     "      factor = clamp_num(entry.get('factor', 1.0), -2.0, 2.0, 1.0)",
     "      staged.append((idx, ext, ldata, geom, factor, actual_w, actual_h))",
@@ -1000,7 +1048,8 @@ Item {
 
   function startSidecarLoader(backgroundPath) {
     sidecarInFlightBackground = backgroundPath
-    sidecarLoader.command = ["python3", "-c", root.sidecarLoaderScript, backgroundPath, root.stageBaseDir, root.stageRootName, root.activeStageGenDir]
+    var screenCount = String(Math.max(1, Quickshell.screens ? Quickshell.screens.length : 1))
+    sidecarLoader.command = ["python3", "-c", root.sidecarLoaderScript, backgroundPath, root.stageBaseDir, root.stageRootName, root.activeStageGenDir, screenCount]
     sidecarLoader.running = true
   }
 
@@ -1077,9 +1126,10 @@ Item {
       else if (gdir !== nextGenDir) continue
       var rawW = Number(l.naturalW || 0)
       var rawH = Number(l.naturalH || 0)
-      var natW = isFinite(rawW) && rawW > 0 ? Math.min(16384, Math.floor(rawW)) : 0
-      var natH = isFinite(rawH) && rawH > 0 ? Math.min(16384, Math.floor(rawH)) : 0
-      if (natW <= 0 || natH <= 0) continue
+      var natW = isFinite(rawW) && rawW > 0 ? Math.floor(rawW) : 0
+      var natH = isFinite(rawH) && rawH > 0 ? Math.floor(rawH) : 0
+      if (natW <= 0 || natH <= 0 || natW > root.maxLayerNativeDim || natH > root.maxLayerNativeDim) continue
+      if (natW * natH > root.maxLayerNativePixels) continue
       var aspect = natW / natH
       if (!isFinite(aspect) || aspect < root.minLayerAspectRatio || aspect > root.maxLayerAspectRatio) continue
       var geom = l.geometry === "bottom" ? "bottom" : "fill"
@@ -1132,7 +1182,7 @@ Item {
   // Keep combined decoded RGBA pixels across all layers and all screens within
   // maxTotalLayerPixels so multi-layer scenes cannot exhaust shell memory.
   readonly property real layerDecodeBudgetScale: {
-    var layers = root.parallaxLayers
+    var layers = root.budgetedParallaxLayers
     var screens = Quickshell.screens
     if (!layers || layers.length === 0 || !screens || screens.length === 0) return 1.0
     var totalPixels = 0
@@ -1321,7 +1371,7 @@ Item {
 
         Repeater {
           id: layeredStack
-          model: panel.layeredActive ? root.parallaxLayers : []
+          model: panel.layeredActive ? root.budgetedParallaxLayers : []
           delegate: Item {
             id: layerItem
             required property var modelData
