@@ -480,13 +480,22 @@ Item {
   property string sidecarTargetBackground: ""
   property string sidecarInFlightBackground: ""
   property bool sidecarReloadQueued: false
+  readonly property string stageBaseDir: {
+    var runtime = Quickshell.env("XDG_RUNTIME_DIR")
+    if (runtime && runtime.charAt(0) === "/") return runtime
+    return root.home + "/.cache/omarchy-parallax"
+  }
+  readonly property string stageRootName: "omarchy-parallax-stage-" + Date.now().toString(36) + Math.floor(Math.random() * 1e9).toString(36)
+  readonly property string stageRootDir: stageBaseDir + "/" + stageRootName
+  property string activeStageGenDir: ""
   readonly property int maxSidecarBytes: 65536
   readonly property int maxLayerFileBytes: 52428800
+  readonly property int maxSceneFileBytes: 67108864
   readonly property int maxLayerCount: 8
   readonly property int maxLayerDecodeDim: 8192
   readonly property real maxTotalLayerPixels: 32000000
-  readonly property real minLayerAspectRatio: 0.125
-  readonly property real maxLayerAspectRatio: 8.0
+  readonly property real minLayerAspectRatio: 0.1
+  readonly property real maxLayerAspectRatio: 10.0
 
   readonly property bool parallaxActive: parallax && !suspended && !Style.reduceMotion
     && !isVideo(displayedBackground) && (parallaxLayers.length > 0 || parallaxSingleImage)
@@ -677,54 +686,146 @@ Item {
   // sidecar renders each layer on its own depth. Schema:
   //   { "layers": [ { "file": "<relative-image>", "geometry": "fill"|"bottom",
   //                   "factor": 0.45, "naturalW": 3834, "naturalH": 1078 }, ... ] }
-  // Layers are placed in file order (back to front). Sidecars and layer paths
-  // are checked before reading with O_NOFOLLOW, fstat regular-file/size caps,
-  // and realpath containment strictly inside the scene directory. A missing or
-  // malformed sidecar falls back to the single-image mode.
+  // Layers are placed in file order (back to front). Sidecars and layer files
+  // are traversed strictly via kernel dir_fd + O_NOFOLLOW, fstat-checked before
+  // reading, read ONCE into memory, header-parsed for true image dimensions
+  // (ignoring untrusted sidecar naturalW/naturalH), and staged into a private
+  // 0700 runtime directory so Qt Image never reopens any path inside the scene
+  // directory. A missing or malformed sidecar falls back to single-image mode.
+  readonly property string sidecarCleanupScript: [
+    "import os, re, shutil, stat, sys",
+    "base, name = sys.argv[1], sys.argv[2]",
+    "if not base or not os.path.isabs(base) or not re.fullmatch(r'omarchy-parallax-stage-[a-z0-9]+', name):",
+    "  sys.exit(0)",
+    "if os.path.islink(base) or not os.path.isdir(base):",
+    "  sys.exit(0)",
+    "target = os.path.join(base, name)",
+    "try:",
+    "  st = os.lstat(target)",
+    "  if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid():",
+    "    shutil.rmtree(target, ignore_errors=True)",
+    "except OSError:",
+    "  pass"
+  ].join("\n")
+
   readonly property string sidecarLoaderScript: [
-    "import json, math, os, re, stat, sys",
+    "import json, math, os, re, shutil, stat, struct, sys, tempfile",
     "MAX_SIDECAR = 65536",
     "MAX_LAYER_BYTES = 52428800",
+    "MAX_SCENE_BYTES = 67108864",
     "MAX_LAYERS = 8",
     "MAX_DIM = 16384",
+    "MIN_ASPECT = 0.1",
+    "MAX_ASPECT = 10.0",
     "SAFE_REL = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]*\\.(png|jpe?g|webp)$', re.IGNORECASE)",
+    "SAFE_STAGE = re.compile(r'^omarchy-parallax-stage-[a-z0-9]+$')",
     "O_NONBLOCK = getattr(os, 'O_NONBLOCK', 0)",
     "O_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)",
-    "def has_symlink_component(root_dir, rel_path):",
-    "  cur = root_dir",
-    "  for part in rel_path.split('/'):",
-    "    if not part or part in ('.', '..'):",
-    "      return True",
-    "    cur = os.path.join(cur, part)",
-    "    if os.path.islink(cur):",
-    "      return True",
-    "  return False",
-    "def is_strictly_inside(root_dir, path):",
+    "O_DIRECTORY = getattr(os, 'O_DIRECTORY', 0)",
+    "def read_regular_under_dirfd(base_fd, rel_path, max_bytes):",
+    "  parts = rel_path.split('/')",
+    "  if not parts or any(not p or p in ('.', '..') or '\\x00' in p for p in parts):",
+    "    return None",
+    "  cur_fd = base_fd",
+    "  owned_fds = []",
     "  try:",
-    "    return os.path.commonpath([root_dir, path]) == root_dir and path != root_dir",
-    "  except ValueError:",
-    "    return False",
-    "def open_regular_inside(root_dir, rel_path, max_bytes):",
-    "  if has_symlink_component(root_dir, rel_path):",
-    "    return None, ''",
-    "  candidate = os.path.join(root_dir, rel_path)",
-    "  try:",
-    "    fd = os.open(candidate, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)",
+    "    for part in parts[:-1]:",
+    "      nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=cur_fd)",
+    "      owned_fds.append(nxt)",
+    "      cur_fd = nxt",
+    "    fd = os.open(parts[-1], os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK, dir_fd=cur_fd)",
+    "    try:",
+    "      st = os.fstat(fd)",
+    "      if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:",
+    "        os.close(fd)",
+    "        return None",
+    "      with os.fdopen(fd, 'rb') as fh:",
+    "        data = fh.read(max_bytes + 1)",
+    "    except OSError:",
+    "      try: os.close(fd)",
+    "      except OSError: pass",
+    "      return None",
+    "    if not data or len(data) > max_bytes:",
+    "      return None",
+    "    return data",
     "  except OSError:",
-    "    return None, ''",
-    "  try:",
-    "    st = os.fstat(fd)",
-    "    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:",
-    "      os.close(fd)",
-    "      return None, ''",
-    "    real = os.path.realpath(candidate)",
-    "    if not is_strictly_inside(root_dir, real):",
-    "      os.close(fd)",
-    "      return None, ''",
-    "    return fd, real",
-    "  except OSError:",
-    "    os.close(fd)",
-    "    return None, ''",
+    "    return None",
+    "  finally:",
+    "    for dfd in reversed(owned_fds):",
+    "      try: os.close(dfd)",
+    "      except OSError: pass",
+    "def parse_png_dims(data):",
+    "  if len(data) >= 24 and data[:8] == b'\\x89PNG\\r\\n\\x1a\\n' and data[12:16] == b'IHDR':",
+    "    w, h = struct.unpack('>II', data[16:24])",
+    "    return w, h",
+    "  return 0, 0",
+    "def parse_webp_dims(data):",
+    "  if len(data) < 20 or data[:4] != b'RIFF' or data[8:12] != b'WEBP':",
+    "    return 0, 0",
+    "  pos = 12",
+    "  n = len(data)",
+    "  while pos + 8 <= n:",
+    "    ctype = data[pos:pos+4]",
+    "    clen = struct.unpack('<I', data[pos+4:pos+8])[0]",
+    "    pstart = pos + 8",
+    "    pend = pstart + clen",
+    "    if pend > n:",
+    "      break",
+    "    if ctype == b'VP8X' and clen >= 10:",
+    "      w = 1 + int.from_bytes(data[pstart+4:pstart+7], 'little')",
+    "      h = 1 + int.from_bytes(data[pstart+7:pstart+10], 'little')",
+    "      return w, h",
+    "    if ctype == b'VP8L' and clen >= 5 and data[pstart] == 0x2F:",
+    "      b = struct.unpack('<I', data[pstart+1:pstart+5])[0]",
+    "      return (b & 0x3FFF) + 1, ((b >> 14) & 0x3FFF) + 1",
+    "    if ctype == b'VP8 ' and clen >= 10 and data[pstart+3:pstart+6] == b'\\x9d\\x01\\x2a':",
+    "      w = struct.unpack('<H', data[pstart+6:pstart+8])[0] & 0x3FFF",
+    "      h = struct.unpack('<H', data[pstart+8:pstart+10])[0] & 0x3FFF",
+    "      return w, h",
+    "    pos = pend + (clen & 1)",
+    "  return 0, 0",
+    "def parse_jpeg_dims(data):",
+    "  if len(data) < 4 or data[:2] != b'\\xff\\xd8':",
+    "    return 0, 0",
+    "  pos = 2",
+    "  n = len(data)",
+    "  sof = {0xC0,0xC1,0xC2,0xC3,0xC5,0xC6,0xC7,0xC9,0xCA,0xCB,0xCD,0xCE,0xCF}",
+    "  while pos < n:",
+    "    while pos < n and data[pos] != 0xFF:",
+    "      pos += 1",
+    "    while pos < n and data[pos] == 0xFF:",
+    "      pos += 1",
+    "    if pos >= n:",
+    "      break",
+    "    marker = data[pos]",
+    "    pos += 1",
+    "    if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7) or marker in (0x00, 0x01):",
+    "      continue",
+    "    if pos + 2 > n:",
+    "      break",
+    "    seg_len = struct.unpack('>H', data[pos:pos+2])[0]",
+    "    if seg_len < 2 or pos + seg_len > n:",
+    "      break",
+    "    if marker in sof and seg_len >= 7:",
+    "      h, w = struct.unpack('>HH', data[pos+3:pos+7])",
+    "      return w, h",
+    "    pos += seg_len",
+    "  return 0, 0",
+    "def parse_image_info(data):",
+    "  if data[:8] == b'\\x89PNG\\r\\n\\x1a\\n':",
+    "    w, h = parse_png_dims(data); ext = 'png'",
+    "  elif len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP':",
+    "    w, h = parse_webp_dims(data); ext = 'webp'",
+    "  elif data[:2] == b'\\xff\\xd8':",
+    "    w, h = parse_jpeg_dims(data); ext = 'jpg'",
+    "  else:",
+    "    return 0, 0, ''",
+    "  if w <= 0 or h <= 0 or w > MAX_DIM or h > MAX_DIM:",
+    "    return 0, 0, ''",
+    "  aspect = w / float(h)",
+    "  if aspect < MIN_ASPECT or aspect > MAX_ASPECT:",
+    "    return 0, 0, ''",
+    "  return w, h, ext",
     "def clamp_num(val, lo, hi, default):",
     "  if isinstance(val, bool) or val is None:",
     "    return default",
@@ -735,88 +836,171 @@ Item {
     "  if not math.isfinite(num):",
     "    return default",
     "  return max(lo, min(hi, num))",
+    "def ensure_stage_root(stage_base, stage_name):",
+    "  uid = os.getuid()",
+    "  if not stage_base or not os.path.isabs(stage_base) or not SAFE_STAGE.match(stage_name):",
+    "    return ''",
+    "  if not os.path.exists(stage_base):",
+    "    os.makedirs(stage_base, mode=0o700, exist_ok=True)",
+    "  bst = os.lstat(stage_base)",
+    "  if not stat.S_ISDIR(bst.st_mode) or bst.st_uid != uid:",
+    "    return ''",
+    "  # Reap orphaned stage roots belonging to dead shell processes.",
+    "  try:",
+    "    for entry in os.listdir(stage_base):",
+    "      if entry == stage_name or not SAFE_STAGE.match(entry):",
+    "        continue",
+    "      epath = os.path.join(stage_base, entry)",
+    "      est = os.lstat(epath)",
+    "      if not stat.S_ISDIR(est.st_mode) or est.st_uid != uid:",
+    "        continue",
+    "      pid_path = os.path.join(epath, '.pid')",
+    "      try:",
+    "        pfd = os.open(pid_path, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)",
+    "        with os.fdopen(pfd, 'rb') as pf:",
+    "          pid = int(pf.read(32).decode('ascii', 'ignore').strip())",
+    "        if pid > 0:",
+    "          try:",
+    "            os.kill(pid, 0)",
+    "          except ProcessLookupError:",
+    "            shutil.rmtree(epath, ignore_errors=True)",
+    "          except PermissionError:",
+    "            pass",
+    "      except (OSError, ValueError):",
+    "        pass",
+    "  except OSError:",
+    "    pass",
+    "  root_dir = os.path.join(stage_base, stage_name)",
+    "  if not os.path.exists(root_dir):",
+    "    os.makedirs(root_dir, mode=0o700, exist_ok=True)",
+    "  rst = os.lstat(root_dir)",
+    "  if not stat.S_ISDIR(rst.st_mode) or rst.st_uid != uid or (rst.st_mode & 0o077):",
+    "    return ''",
+    "  pid_file = os.path.join(root_dir, '.pid')",
+    "  if not os.path.exists(pid_file):",
+    "    try:",
+    "      pfd = os.open(pid_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)",
+    "      with os.fdopen(pfd, 'wb') as pf:",
+    "        pf.write(str(os.getppid()).encode('ascii'))",
+    "    except OSError:",
+    "      pass",
+    "  return root_dir",
     "def main():",
-    "  if len(sys.argv) < 2 or not sys.argv[1]:",
+    "  if len(sys.argv) < 4 or not sys.argv[1]:",
     "    print('[]')",
     "    return",
-    "  bg_path = sys.argv[1]",
+    "  bg_path, stage_base, stage_name = sys.argv[1], sys.argv[2], sys.argv[3]",
+    "  prev_gen = sys.argv[4] if len(sys.argv) >= 5 else ''",
     "  bg_parent = os.path.dirname(bg_path)",
     "  if not bg_parent:",
     "    print('[]')",
     "    return",
     "  bg_dir = os.path.realpath(bg_parent)",
-    "  if not os.path.isdir(bg_dir):",
+    "  try:",
+    "    bg_fd = os.open(bg_dir, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW)",
+    "  except OSError:",
     "    print('[]')",
     "    return",
-    "  stem = os.path.splitext(os.path.basename(bg_path))[0]",
-    "  if not stem or stem in ('.', '..') or '/' in stem or '\\\\' in stem or '\\x00' in stem:",
-    "    print('[]')",
-    "    return",
-    "  sidecar_name = stem + '.layers.json'",
-    "  candidates = []",
-    "  layers_link = os.path.join(bg_dir, 'layers')",
-    "  if not os.path.islink(layers_link) and os.path.isdir(layers_link):",
-    "    layers_real = os.path.realpath(layers_link)",
-    "    if is_strictly_inside(bg_dir, layers_real):",
-    "      candidates.append((layers_real, sidecar_name))",
-    "  candidates.append((bg_dir, sidecar_name))",
-    "  scene_dir = ''",
-    "  raw = b''",
-    "  for cdir, cname in candidates:",
-    "    fd, _ = open_regular_inside(cdir, cname, MAX_SIDECAR)",
-    "    if fd is None:",
-    "      continue",
-    "    try:",
-    "      with os.fdopen(fd, 'rb') as fh:",
-    "        data = fh.read(MAX_SIDECAR + 1)",
-    "    except OSError:",
-    "      continue",
-    "    if not data or len(data) > MAX_SIDECAR:",
+    "  layers_fd = -1",
+    "  gen_dir = ''",
+    "  try:",
+    "    stem = os.path.splitext(os.path.basename(bg_path))[0]",
+    "    if not stem or stem in ('.', '..') or '/' in stem or '\\\\' in stem or '\\x00' in stem:",
     "      print('[]')",
     "      return",
-    "    scene_dir = cdir",
-    "    raw = data",
-    "    break",
-    "  if not scene_dir or not raw:",
-    "    print('[]')",
-    "    return",
-    "  try:",
-    "    obj = json.loads(raw.decode('utf-8'))",
+    "    sidecar_name = stem + '.layers.json'",
+    "    raw = None",
+    "    scene_fd = -1",
+    "    try:",
+    "      layers_fd = os.open('layers', os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=bg_fd)",
+    "      cand = read_regular_under_dirfd(layers_fd, sidecar_name, MAX_SIDECAR)",
+    "      if cand is not None:",
+    "        raw = cand",
+    "        scene_fd = layers_fd",
+    "    except OSError:",
+    "      layers_fd = -1",
+    "    if raw is None:",
+    "      cand = read_regular_under_dirfd(bg_fd, sidecar_name, MAX_SIDECAR)",
+    "      if cand is not None:",
+    "        raw = cand",
+    "        scene_fd = bg_fd",
+    "    if raw is None or scene_fd < 0:",
+    "      print('[]')",
+    "      return",
+    "    try:",
+    "      obj = json.loads(raw.decode('utf-8'))",
+    "    except Exception:",
+    "      print('[]')",
+    "      return",
+    "    if not isinstance(obj, dict) or not isinstance(obj.get('layers'), list):",
+    "      print('[]')",
+    "      return",
+    "    stage_root = ensure_stage_root(stage_base, stage_name)",
+    "    if not stage_root:",
+    "      print('[]')",
+    "      return",
+    "    staged = []",
+    "    total_bytes = 0",
+    "    for idx, entry in enumerate(obj['layers'][:MAX_LAYERS]):",
+    "      if not isinstance(entry, dict):",
+    "        continue",
+    "      f = entry.get('file')",
+    "      if not isinstance(f, str):",
+    "        continue",
+    "      f = f.strip()",
+    "      if (not f or len(f) > 256 or f[0] in ('/', '~') or '..' in f or '//' in f",
+    "          or '\\\\' in f or '://' in f or '?' in f or '#' in f or not SAFE_REL.match(f)):",
+    "        continue",
+    "      rem = MAX_SCENE_BYTES - total_bytes",
+    "      if rem <= 0:",
+    "        break",
+    "      ldata = read_regular_under_dirfd(scene_fd, f, min(MAX_LAYER_BYTES, rem))",
+    "      if ldata is None:",
+    "        continue",
+    "      actual_w, actual_h, ext = parse_image_info(ldata)",
+    "      if not ext:",
+    "        continue",
+    "      total_bytes += len(ldata)",
+    "      geom = 'bottom' if entry.get('geometry') == 'bottom' else 'fill'",
+    "      factor = clamp_num(entry.get('factor', 1.0), -2.0, 2.0, 1.0)",
+    "      staged.append((idx, ext, ldata, geom, factor, actual_w, actual_h))",
+    "    if not staged:",
+    "      print('[]')",
+    "      return",
+    "    gen_dir = tempfile.mkdtemp(prefix='gen-', dir=stage_root)",
+    "    out = []",
+    "    for idx, ext, ldata, geom, factor, actual_w, actual_h in staged:",
+    "      out_name = f'layer-{idx}.{ext}'",
+    "      out_path = os.path.join(gen_dir, out_name)",
+    "      ofd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)",
+    "      with os.fdopen(ofd, 'wb') as outf:",
+    "        outf.write(ldata)",
+    "      out.append({'path': out_path, 'geometry': geom, 'factor': factor, 'naturalW': actual_w, 'naturalH': actual_h})",
+    "    # Keep the newly staged gen dir (and optional prev_gen while transitioning); prune older ones.",
+    "    for entry in os.listdir(stage_root):",
+    "      if not entry.startswith('gen-'):",
+    "        continue",
+    "      epath = os.path.join(stage_root, entry)",
+    "      if epath == gen_dir or (prev_gen and epath == prev_gen):",
+    "        continue",
+    "      shutil.rmtree(epath, ignore_errors=True)",
+    "    print(json.dumps(out, separators=(',', ':')))",
     "  except Exception:",
+    "    if gen_dir:",
+    "      shutil.rmtree(gen_dir, ignore_errors=True)",
     "    print('[]')",
-    "    return",
-    "  if not isinstance(obj, dict) or not isinstance(obj.get('layers'), list):",
-    "    print('[]')",
-    "    return",
-    "  out = []",
-    "  for entry in obj['layers'][:MAX_LAYERS]:",
-    "    if not isinstance(entry, dict):",
-    "      continue",
-    "    f = entry.get('file')",
-    "    if not isinstance(f, str):",
-    "      continue",
-    "    f = f.strip()",
-    "    if (not f or len(f) > 256 or f[0] in ('/', '~') or '..' in f or '//' in f",
-    "        or '\\\\' in f or '://' in f or '?' in f or '#' in f or not SAFE_REL.match(f)):",
-    "      continue",
-    "    lfd, lreal = open_regular_inside(scene_dir, f, MAX_LAYER_BYTES)",
-    "    if lfd is None:",
-    "      continue",
-    "    os.close(lfd)",
-    "    geom = 'bottom' if entry.get('geometry') == 'bottom' else 'fill'",
-    "    factor = clamp_num(entry.get('factor', 1.0), -2.0, 2.0, 1.0)",
-    "    nat_w_f = clamp_num(entry.get('naturalW', 0), 0.0, float(MAX_DIM), 0.0)",
-    "    nat_h_f = clamp_num(entry.get('naturalH', 0), 0.0, float(MAX_DIM), 0.0)",
-    "    nat_w = int(math.floor(nat_w_f)) if nat_w_f > 0 else 0",
-    "    nat_h = int(math.floor(nat_h_f)) if nat_h_f > 0 else 0",
-    "    out.append({'path': lreal, 'geometry': geom, 'factor': factor, 'naturalW': nat_w, 'naturalH': nat_h})",
-    "  print(json.dumps(out, separators=(',', ':')))",
+    "  finally:",
+    "    if layers_fd >= 0:",
+    "      try: os.close(layers_fd)",
+    "      except OSError: pass",
+    "    try: os.close(bg_fd)",
+    "    except OSError: pass",
     "main()"
   ].join("\n")
 
   function startSidecarLoader(backgroundPath) {
     sidecarInFlightBackground = backgroundPath
-    sidecarLoader.command = ["python3", "-c", root.sidecarLoaderScript, backgroundPath]
+    sidecarLoader.command = ["python3", "-c", root.sidecarLoaderScript, backgroundPath, root.stageBaseDir, root.stageRootName, root.activeStageGenDir]
     sidecarLoader.running = true
   }
 
@@ -877,20 +1061,30 @@ Item {
       root.parallaxLayers = []
       return
     }
+    var expectedPrefix = root.stageRootDir + "/gen-"
+    var nextGenDir = ""
     var layers = []
     var count = Math.min(arr.length, root.maxLayerCount)
     for (var i = 0; i < count; i++) {
       var l = arr[i]
       if (!l || typeof l.path !== "string") continue
       var p = String(l.path)
-      if (!p || p.charAt(0) !== "/" || p.indexOf("..") !== -1 || /[\x00-\x1f]/.test(p)) continue
-      var geom = l.geometry === "bottom" ? "bottom" : "fill"
-      var rawFactor = (l.factor === undefined || l.factor === null) ? 1.0 : Number(l.factor)
-      var factor = isFinite(rawFactor) ? Math.max(-2.0, Math.min(2.0, rawFactor)) : 1.0
+      if (!p || p.indexOf(expectedPrefix) !== 0 || p.indexOf("..") !== -1 || /[\x00-\x1f]/.test(p)) continue
+      var slash = p.lastIndexOf("/")
+      var gdir = slash > 0 ? p.substring(0, slash) : ""
+      if (!gdir) continue
+      if (nextGenDir === "") nextGenDir = gdir
+      else if (gdir !== nextGenDir) continue
       var rawW = Number(l.naturalW || 0)
       var rawH = Number(l.naturalH || 0)
       var natW = isFinite(rawW) && rawW > 0 ? Math.min(16384, Math.floor(rawW)) : 0
       var natH = isFinite(rawH) && rawH > 0 ? Math.min(16384, Math.floor(rawH)) : 0
+      if (natW <= 0 || natH <= 0) continue
+      var aspect = natW / natH
+      if (!isFinite(aspect) || aspect < root.minLayerAspectRatio || aspect > root.maxLayerAspectRatio) continue
+      var geom = l.geometry === "bottom" ? "bottom" : "fill"
+      var rawFactor = (l.factor === undefined || l.factor === null) ? 1.0 : Number(l.factor)
+      var factor = isFinite(rawFactor) ? Math.max(-2.0, Math.min(2.0, rawFactor)) : 1.0
       layers.push({
         path: p,
         geometry: geom,
@@ -899,6 +1093,7 @@ Item {
         naturalH: natH
       })
     }
+    root.activeStageGenDir = nextGenDir
     root.parallaxLayers = layers
   }
 
@@ -911,20 +1106,26 @@ Item {
   }
 
   function layerRawDecodeSize(layer, panelW, panelH, dpr) {
-    if (!layer || panelW <= 0 || panelH <= 0) return { width: 0, height: 0 }
+    if (!layer || panelW <= 0 || panelH <= 0 || !(layer.naturalW > 0) || !(layer.naturalH > 0)) {
+      return { width: 0, height: 0 }
+    }
     var scale = (dpr && dpr > 0) ? dpr : 1
     var overscan = 1.10
-    var aspect = clampedLayerAspect(layer, panelW, panelH)
+    var aspect = layer.naturalW / layer.naturalH
     var minCoverW = panelW * overscan
     var minCoverH = panelH * overscan
     var coverW = Math.max(minCoverW, minCoverH * aspect)
     var itemW = layer.geometry === "bottom" ? minCoverW : coverW
-    var itemH = aspect > 0 ? (itemW / aspect) : minCoverH
-    var capW = layer.naturalW > 0 ? Math.min(root.maxLayerDecodeDim, layer.naturalW) : root.maxLayerDecodeDim
-    var capH = layer.naturalH > 0 ? Math.min(root.maxLayerDecodeDim, layer.naturalH) : root.maxLayerDecodeDim
+    var itemH = itemW / aspect
+    var s = Math.min(
+      1.0,
+      root.maxLayerDecodeDim / Math.max(layer.naturalW, layer.naturalH),
+      (itemW * scale) / layer.naturalW,
+      (itemH * scale) / layer.naturalH
+    )
     return {
-      width: Math.min(capW, Math.max(1, Math.ceil(itemW * scale))),
-      height: Math.min(capH, Math.max(1, Math.ceil(itemH * scale)))
+      width: Math.max(1, Math.ceil(layer.naturalW * s)),
+      height: Math.max(1, Math.ceil(layer.naturalH * s))
     }
   }
 
@@ -954,6 +1155,7 @@ Item {
     cursorPollerRestart.stop()
     cursorPoller.running = false
     sidecarLoader.running = false
+    Util.execArgv(["python3", "-c", root.sidecarCleanupScript, root.stageBaseDir, root.stageRootName])
   }
 
   Variants {
@@ -1147,7 +1349,7 @@ Item {
               source: decodeW > 0 ? root.imageUrl(modelData.path) : ""
               sourceSize.width: decodeW
               sourceSize.height: decodeH
-              fillMode: Image.PreserveAspectCrop
+              fillMode: Image.PreserveAspectFit
               asynchronous: true
               cache: false
               smooth: true
